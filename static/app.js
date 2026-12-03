@@ -144,15 +144,95 @@ const PROVIDER_DIRECT_SEARCH_URLS = {
   540: "https://elisaviihde.fi/haku?q={q}",
 };
 
+function safeStorageGet(key, fallback = "") {
+  try {
+    const val = localStorage.getItem(key);
+    return val !== null ? val : fallback;
+  } catch (_e) {
+    return fallback;
+  }
+}
+
+function safeStorageSet(key, value) {
+  try {
+    localStorage.setItem(key, value);
+  } catch (_e) {}
+}
+
+function safeStorageGetJson(key, fallback) {
+  try {
+    const raw = localStorage.getItem(key);
+    if (!raw) return fallback;
+    const parsed = JSON.parse(raw);
+    return parsed !== null && typeof parsed === "object" ? parsed : fallback;
+  } catch (_e) {
+    return fallback;
+  }
+}
+
+function safeExternalUrl(url) {
+  if (!url || typeof url !== "string") return "#";
+  const trimmed = url.trim();
+  if (trimmed.startsWith("https://") || trimmed.startsWith("http://")) {
+    return trimmed;
+  }
+  return "#";
+}
+
+// Bounded in-memory cache for TMDB watch/providers responses (5-minute TTL)
+const WATCH_PROVIDER_CACHE_TTL_MS = 5 * 60 * 1000;
+const WATCH_PROVIDER_CACHE_MAX = 400;
+const watchProviderCache = new Map();
+
+function getCachedWatchProviders(cacheKey) {
+  const entry = watchProviderCache.get(cacheKey);
+  if (!entry) return null;
+  if (Date.now() - entry.ts < WATCH_PROVIDER_CACHE_TTL_MS) {
+    return entry.data;
+  }
+  watchProviderCache.delete(cacheKey);
+  return null;
+}
+
+function setCachedWatchProviders(cacheKey, data) {
+  if (watchProviderCache.size >= WATCH_PROVIDER_CACHE_MAX) {
+    const oldestKey = watchProviderCache.keys().next().value;
+    watchProviderCache.delete(oldestKey);
+  }
+  watchProviderCache.set(cacheKey, { ts: Date.now(), data });
+}
+
+async function mapWithConcurrency(items, limit, workerFn) {
+  const results = new Array(items.length);
+  let nextIdx = 0;
+  const workerCount = Math.min(limit, items.length);
+  await Promise.all(
+    Array.from({ length: workerCount }, async () => {
+      while (nextIdx < items.length) {
+        const current = nextIdx++;
+        results[current] = await workerFn(items[current], current);
+      }
+    })
+  );
+  return results;
+}
+
 const state = {
   backendAvailable: false,
   apiBase: ".",
   staticSnapshot: window.STREAMPULSE_STATIC_DATA || null,
-  clientTmdbKey: localStorage.getItem("streampulse_tmdb_key") || DEFAULT_TMDB_API_KEY,
-  country: localStorage.getItem("streampulse_country") || "FI",
+  clientTmdbKey: safeStorageGet("streampulse_tmdb_key", DEFAULT_TMDB_API_KEY) || DEFAULT_TMDB_API_KEY,
+  country: safeStorageGet("streampulse_country", "FI") || "FI",
   providers: [],
+  providerById: new Map(),
+  providerByShort: new Map(),
   categories: [],
-  selectedProviders: new Set(JSON.parse(localStorage.getItem("streampulse_providers") || "[]")),
+  categoryById: new Map(),
+  selectedProviders: new Set(
+    Array.isArray(safeStorageGetJson("streampulse_providers", []))
+      ? safeStorageGetJson("streampulse_providers", [])
+      : []
+  ),
   selectedCategories: new Set(),
   searchQuery: "",
   mediaType: "all",
@@ -163,10 +243,12 @@ const state = {
   nextCursor: null,
   hasNextPage: false,
   items: [],
-  watchlist: JSON.parse(localStorage.getItem("streampulse_watchlist") || "{}"),
+  watchlist: safeStorageGetJson("streampulse_watchlist", {}),
   showingWatchlist: false,
   tmdbStatus: { configured: true, valid: true, message: "TMDB API Connected" },
   jwExactUrlIndex: {},
+  catalogRequestSeq: 0,
+  detailRequestSeq: 0,
 };
 
 const els = {
@@ -308,6 +390,7 @@ async function initApp() {
 
   // Populate Categories
   state.categories = config.categories || config.genres || [];
+  state.categoryById = new Map(state.categories.map((c) => [c.id, c]));
   renderSearchCategoryDropdown();
   renderCategoriesRail();
 
@@ -469,49 +552,54 @@ async function enrichTmdbRawItemClient(r, defaultType, enforcedCategoryCodes = [
   const genres = Array.from(genreNameSet);
   const genreCodes = Array.from(genreCodeSet);
 
-  let offersAll = [];
-  try {
-    const wpCall = buildTmdbFetchArgs(`/${mType}/${r.id}/watch/providers`);
-    const wpResp = await fetch(wpCall.url, { headers: wpCall.headers });
-    if (wpResp.ok) {
-      const wpData = await wpResp.json();
-      const regionData = (wpData.results || {})[state.country] || {};
-      const fallbackLink = regionData.link || "";
-      const seenProvCat = new Set();
+  const wpCacheKey = `${state.country}:${mType}:${tmdbId}`;
+  let offersAll = getCachedWatchProviders(wpCacheKey);
+  if (!offersAll) {
+    offersAll = [];
+    try {
+      const wpCall = buildTmdbFetchArgs(`/${mType}/${r.id}/watch/providers`);
+      const wpResp = await fetch(wpCall.url, { headers: wpCall.headers });
+      if (wpResp.ok) {
+        const wpData = await wpResp.json();
+        const regionData = (wpData.results || {})[state.country] || {};
+        const fallbackLink = regionData.link || "";
+        const seenProvCat = new Set();
 
-      const mapGroup = (arr, mTypeLabel, catLabel) => {
-        const out = [];
-        for (const p of arr || []) {
-          const dedupKey = `${p.provider_id}:${catLabel}`;
-          if (seenProvCat.has(dedupKey)) continue;
-          seenProvCat.add(dedupKey);
-          const knownProv = state.providers.find((x) => Number(x.id) === Number(p.provider_id));
-          out.push({
-            providerId: p.provider_id,
-            providerName: p.provider_name,
-            providerShortName: knownProv ? knownProv.shortName : String(p.provider_id),
-            icon: p.logo_path ? `${TMDB_IMAGE_BASE}/w92${p.logo_path}` : knownProv ? knownProv.icon : "",
-            monetizationType: mTypeLabel,
-            category: catLabel,
-            quality: "HD",
-            url: buildDirectProviderUrl(p.provider_id, p.provider_name, title, fallbackLink, tmdbId, mType),
-          });
-        }
-        return out;
-      };
+        const mapGroup = (arr, mTypeLabel, catLabel) => {
+          const out = [];
+          for (const p of arr || []) {
+            const dedupKey = `${p.provider_id}:${catLabel}`;
+            if (seenProvCat.has(dedupKey)) continue;
+            seenProvCat.add(dedupKey);
+            const knownProv = state.providerById.get(Number(p.provider_id));
+            out.push({
+              providerId: p.provider_id,
+              providerName: p.provider_name,
+              providerShortName: knownProv ? knownProv.shortName : String(p.provider_id),
+              icon: p.logo_path ? `${TMDB_IMAGE_BASE}/w92${p.logo_path}` : knownProv ? knownProv.icon : "",
+              monetizationType: mTypeLabel,
+              category: catLabel,
+              quality: "HD",
+              url: buildDirectProviderUrl(p.provider_id, p.provider_name, title, fallbackLink, tmdbId, mType),
+            });
+          }
+          return out;
+        };
 
-      offersAll = [
-        ...mapGroup(regionData.flatrate, "FLATRATE", "stream"),
-        ...mapGroup(regionData.free, "FREE", "stream"),
-        ...mapGroup(regionData.ads, "ADS", "stream"),
-        ...mapGroup(regionData.rent, "RENT", "rent"),
-        ...mapGroup(regionData.buy, "BUY", "buy"),
-      ];
+        offersAll = [
+          ...mapGroup(regionData.flatrate, "FLATRATE", "stream"),
+          ...mapGroup(regionData.free, "FREE", "stream"),
+          ...mapGroup(regionData.ads, "ADS", "stream"),
+          ...mapGroup(regionData.rent, "RENT", "rent"),
+          ...mapGroup(regionData.buy, "BUY", "buy"),
+        ];
+      }
+    } catch (_e) {}
+
+    if (!offersAll.length && cachedJw && cachedJw.offers) {
+      offersAll = cachedJw.offers.all || [];
     }
-  } catch (_e) {}
-
-  if (!offersAll.length && cachedJw && cachedJw.offers) {
-    offersAll = cachedJw.offers.all || [];
+    setCachedWatchProviders(wpCacheKey, offersAll);
   }
 
   return {
@@ -569,15 +657,11 @@ async function fetchClientTmdbCatalog(pageNum = 1) {
         : "/search/multi";
 
     // Fetch pages 1 and 2 in parallel so filtering by category or platform still yields plenty of matches
+    const s1 = buildTmdbFetchArgs(endpoint, { query: q, language: "en-US", page: pageNum });
+    const s2 = pageNum === 1 ? buildTmdbFetchArgs(endpoint, { query: q, language: "en-US", page: 2 }) : null;
     const [r1, r2] = await Promise.all([
-      fetch(buildTmdbFetchArgs(endpoint, { query: q, language: "en-US", page: pageNum }).url, {
-        headers: buildTmdbFetchArgs(endpoint).headers,
-      }),
-      pageNum === 1
-        ? fetch(buildTmdbFetchArgs(endpoint, { query: q, language: "en-US", page: 2 }).url, {
-            headers: buildTmdbFetchArgs(endpoint).headers,
-          })
-        : Promise.resolve(null),
+      fetch(s1.url, { headers: s1.headers }),
+      s2 ? fetch(s2.url, { headers: s2.headers }) : Promise.resolve(null),
     ]);
 
     const d1 = r1 && r1.ok ? await r1.json() : { results: [], total_results: 0, total_pages: 1 };
@@ -601,16 +685,12 @@ async function fetchClientTmdbCatalog(pageNum = 1) {
       return true;
     });
 
-    const enriched = await Promise.all(
-      combinedRaw
-        .slice(0, 24)
-        .map((r) =>
-          enrichTmdbRawItemClient(
-            r,
-            r.media_type || (state.mediaType === "tv" ? "tv" : "movie"),
-            selectedCats
-          )
-        )
+    const enriched = await mapWithConcurrency(combinedRaw.slice(0, 24), 8, (r) =>
+      enrichTmdbRawItemClient(
+        r,
+        r.media_type || (state.mediaType === "tv" ? "tv" : "movie"),
+        selectedCats
+      )
     );
 
     let finalItems = enriched;
@@ -708,18 +788,12 @@ async function fetchClientTmdbCatalog(pageNum = 1) {
   if (state.mediaType === "all") {
     const movieParams = buildDiscoverParams("movie");
     const tvParams = buildDiscoverParams("tv");
-    const mPromise = movieParams
-      ? fetch(buildTmdbFetchArgs("/discover/movie", movieParams).url, {
-          headers: buildTmdbFetchArgs("/discover/movie").headers,
-        })
-      : Promise.resolve(null);
-    const tvPromise = tvParams
-      ? fetch(buildTmdbFetchArgs("/discover/tv", tvParams).url, {
-          headers: buildTmdbFetchArgs("/discover/tv").headers,
-        })
-      : Promise.resolve(null);
-
-    const [mResp, tvResp] = await Promise.all([mPromise, tvPromise]);
+    const mReq = movieParams ? buildTmdbFetchArgs("/discover/movie", movieParams) : null;
+    const tvReq = tvParams ? buildTmdbFetchArgs("/discover/tv", tvParams) : null;
+    const [mResp, tvResp] = await Promise.all([
+      mReq ? fetch(mReq.url, { headers: mReq.headers }) : Promise.resolve(null),
+      tvReq ? fetch(tvReq.url, { headers: tvReq.headers }) : Promise.resolve(null),
+    ]);
     const mData = mResp && mResp.ok ? await mResp.json() : { results: [], total_results: 0, total_pages: 1 };
     const tvData = tvResp && tvResp.ok ? await tvResp.json() : { results: [], total_results: 0, total_pages: 1 };
     const mLimit = tvParams ? 12 : 20;
@@ -747,8 +821,8 @@ async function fetchClientTmdbCatalog(pageNum = 1) {
     }
   }
 
-  let items = await Promise.all(
-    rawList.map((r) => enrichTmdbRawItemClient(r, r.media_type, selectedCats))
+  let items = await mapWithConcurrency(rawList, 8, (r) =>
+    enrichTmdbRawItemClient(r, r.media_type, selectedCats)
   );
 
   if (state.sortBy === "RANDOM") {
@@ -866,7 +940,7 @@ function renderActiveFiltersBar() {
   }
 
   for (const catId of state.selectedCategories) {
-    const cat = state.categories.find((c) => c.id === catId);
+    const cat = state.categoryById.get(catId);
     if (cat) {
       chips.push(`
         <span class="filter-chip">
@@ -878,7 +952,7 @@ function renderActiveFiltersBar() {
   }
 
   for (const shortName of state.selectedProviders) {
-    const prov = state.providers.find((p) => p.shortName === shortName);
+    const prov = state.providerByShort.get(shortName);
     if (prov) {
       chips.push(`
         <span class="filter-chip">
@@ -965,6 +1039,8 @@ async function loadProviders() {
         isSubscription: true,
       }));
     }
+    state.providerById = new Map(state.providers.map((p) => [Number(p.id), p]));
+    state.providerByShort = new Map(state.providers.map((p) => [p.shortName, p]));
     const validShorts = new Set(state.providers.map((p) => p.shortName));
     for (const s of Array.from(state.selectedProviders)) {
       if (!validShorts.has(s)) state.selectedProviders.delete(s);
@@ -1006,6 +1082,8 @@ async function loadCatalog(reset = true) {
     renderWatchlistGrid();
     return;
   }
+
+  const reqSeq = ++state.catalogRequestSeq;
 
   if (reset) {
     state.nextCursor = null;
@@ -1051,13 +1129,16 @@ async function loadCatalog(reset = true) {
       data = await fetchClientTmdbCatalog(pageNum);
     }
 
+    // Discard stale responses if a newer filter/search request has already started
+    if (reqSeq !== state.catalogRequestSeq) return;
+
     const newItems = data.items || [];
     state.items = reset ? newItems : [...state.items, ...newItems];
     state.nextCursor = data.nextCursor;
     state.hasNextPage = Boolean(data.hasNextPage && data.nextCursor);
 
     const catNames = selectedCatsList
-      .map((id) => (state.categories.find((c) => c.id === id) || {}).name || id)
+      .map((id) => (state.categoryById.get(id) || {}).name || id)
       .join(" + ");
     const catSummary = catNames ? ` in ${catNames}` : "";
     const pastMonthSummary = state.pastMonthOnly ? " released in past 30 days" : "";
@@ -1070,14 +1151,14 @@ async function loadCatalog(reset = true) {
     renderTitlesGrid(state.items);
     els.loadMoreContainer.classList.toggle("hidden", !state.hasNextPage);
   } catch (err) {
+    if (reqSeq !== state.catalogRequestSeq) return;
     els.resultsMeta.textContent = "Error loading streaming catalog";
     els.titlesGrid.innerHTML = `<div style="grid-column:1/-1;padding:32px;text-align:center;color:var(--text-secondary);">Could not load catalog. Please check your connection and try again.</div>`;
   }
 }
 
-function getPreferredOffersForCard(item) {
+function getPreferredOffersForCard(item, selectedIdSet) {
   const allOffers = (item.offers && item.offers.all) || [];
-  const selectedIdSet = getSelectedProviderIdSet();
   if (selectedIdSet.size > 0 || state.selectedProviders.size > 0) {
     return [...allOffers].sort((a, b) => {
       const aSel =
@@ -1105,6 +1186,8 @@ function renderTitlesGrid(items) {
     return;
   }
 
+  const selectedIdSet = getSelectedProviderIdSet();
+
   els.titlesGrid.innerHTML = items
     .map((item) => {
       const isSaved = Boolean(state.watchlist[item.id]);
@@ -1113,7 +1196,7 @@ function renderTitlesGrid(items) {
         : item.tmdbScore
         ? `★ ${item.tmdbScore}`
         : "";
-      const offers = getPreferredOffersForCard(item);
+      const offers = getPreferredOffersForCard(item, selectedIdSet);
       const topOffer = offers[0] || null;
 
       const offerIconsHtml = offers
@@ -1126,13 +1209,14 @@ function renderTitlesGrid(items) {
               ? "RENT"
               : "BUY";
           const badgeClass = off.category === "stream" ? "" : "rent";
+          const safeUrl = safeExternalUrl(off.url);
           return `
             <a
-              href="${escapeHtml(off.url || "#")}"
+              href="${escapeHtml(safeUrl)}"
               target="_blank"
               rel="noopener noreferrer"
               class="offer-icon-link"
-              title="Open '${escapeHtml(item.title)}' directly on ${escapeHtml(off.providerName)} (${off.monetizationType} ${off.quality || ""})"
+              title="Open '${escapeHtml(item.title)}' directly on ${escapeHtml(off.providerName)} (${escapeHtml(off.monetizationType)} ${escapeHtml(off.quality || "")})"
               onclick="event.stopPropagation();"
             >
               <img src="${escapeHtml(off.icon || "")}" alt="${escapeHtml(off.providerName)}" loading="lazy" />
@@ -1142,10 +1226,11 @@ function renderTitlesGrid(items) {
         })
         .join("");
 
-      const directLaunchHtml = topOffer && topOffer.url
+      const topSafeUrl = topOffer ? safeExternalUrl(topOffer.url) : "#";
+      const directLaunchHtml = topOffer && topSafeUrl !== "#"
         ? `
           <a
-            href="${escapeHtml(topOffer.url)}"
+            href="${escapeHtml(topSafeUrl)}"
             target="_blank"
             rel="noopener noreferrer"
             class="direct-launch-btn"
@@ -1207,6 +1292,7 @@ function renderWatchlistGrid() {
 }
 
 async function openTitleDetail(nodeId, tmdbId, mediaType) {
+  const detailSeq = ++state.detailRequestSeq;
   els.detailModal.classList.remove("hidden");
   els.detailModalContent.innerHTML = `<div style="padding:48px;text-align:center;color:var(--text-secondary);">Loading streaming links & details...</div>`;
 
@@ -1236,13 +1322,15 @@ async function openTitleDetail(nodeId, tmdbId, mediaType) {
           };
           const vids = (tData.videos && tData.videos.results) || [];
           const trailer = vids.find((v) => v.site === "YouTube" && (v.type === "Trailer" || v.type === "Teaser"));
-          if (trailer) d.trailerUrl = `https://www.youtube.com/watch?v=${trailer.key}`;
+          if (trailer) d.trailerUrl = `https://www.youtube.com/watch?v=${encodeURIComponent(trailer.key)}`;
           if (tData.credits && tData.credits.cast) {
             d.cast = tData.credits.cast.slice(0, 8).map((c) => ({ name: c.name, character: c.character }));
           }
         }
       }
     }
+
+    if (detailSeq !== state.detailRequestSeq) return;
 
     const streamOffers = (d.offers && d.offers.stream) || [];
     const rentOffers = (d.offers && d.offers.rent) || [];
@@ -1253,7 +1341,7 @@ async function openTitleDetail(nodeId, tmdbId, mediaType) {
         .map(
           (o) => `
           <a
-            href="${escapeHtml(o.url || "#")}"
+            href="${escapeHtml(safeExternalUrl(o.url))}"
             target="_blank"
             rel="noopener noreferrer"
             class="offer-launch-card"
@@ -1306,10 +1394,10 @@ async function openTitleDetail(nodeId, tmdbId, mediaType) {
 
       <div class="detail-body">
         ${
-          d.trailerUrl
+          d.trailerUrl && safeExternalUrl(d.trailerUrl) !== "#"
             ? `<div style="margin-bottom:16px;"><a href="${escapeHtml(
-                d.trailerUrl
-              )}" target="_blank" rel="noopener" class="text-btn" style="display:inline-flex;align-items:center;gap:6px;text-decoration:none;border-color:var(--accent);color:#fff;">▶ Watch Official Trailer (YouTube)</a></div>`
+                safeExternalUrl(d.trailerUrl)
+              )}" target="_blank" rel="noopener noreferrer" class="text-btn" style="display:inline-flex;align-items:center;gap:6px;text-decoration:none;border-color:var(--accent);color:#fff;">▶ Watch Official Trailer (YouTube)</a></div>`
             : ""
         }
         <p class="detail-overview">${escapeHtml(d.overview || "No synopsis available.")}</p>
@@ -1363,7 +1451,7 @@ function toggleWatchlistItem(item) {
   } else {
     state.watchlist[item.id] = item;
   }
-  localStorage.setItem("streampulse_watchlist", JSON.stringify(state.watchlist));
+  safeStorageSet("streampulse_watchlist", JSON.stringify(state.watchlist));
   updateWatchlistBadge();
   if (state.showingWatchlist) {
     renderWatchlistGrid();
@@ -1386,7 +1474,7 @@ function bindEvents() {
   // Country Switch
   els.countrySelect.addEventListener("change", async (e) => {
     state.country = e.target.value;
-    localStorage.setItem("streampulse_country", state.country);
+    safeStorageSet("streampulse_country", state.country);
     await loadProviders();
     await loadCatalog(true);
   });
@@ -1493,7 +1581,7 @@ function bindEvents() {
       syncCategoriesUI();
     } else if (type === "provider") {
       state.selectedProviders.delete(val);
-      localStorage.setItem("streampulse_providers", JSON.stringify(Array.from(state.selectedProviders)));
+      safeStorageSet("streampulse_providers", JSON.stringify(Array.from(state.selectedProviders)));
       renderProvidersRail();
     } else if (type === "era") {
       state.eraRange = "";
@@ -1507,7 +1595,7 @@ function bindEvents() {
       els.clearSearchBtn.classList.add("hidden");
       state.selectedCategories.clear();
       state.selectedProviders.clear();
-      localStorage.setItem("streampulse_providers", "[]");
+      safeStorageSet("streampulse_providers", "[]");
       state.eraRange = "";
       els.eraSelect.value = "";
       state.pastMonthOnly = false;
@@ -1540,7 +1628,7 @@ function bindEvents() {
     } else {
       state.selectedProviders.add(shortName);
     }
-    localStorage.setItem("streampulse_providers", JSON.stringify(Array.from(state.selectedProviders)));
+    safeStorageSet("streampulse_providers", JSON.stringify(Array.from(state.selectedProviders)));
     state.showingWatchlist = false;
     els.watchlistToggleBtn.classList.remove("active");
     renderProvidersRail();
@@ -1549,7 +1637,7 @@ function bindEvents() {
 
   els.selectAllSubBtn.addEventListener("click", () => {
     state.selectedProviders.clear();
-    localStorage.setItem("streampulse_providers", "[]");
+    safeStorageSet("streampulse_providers", "[]");
     renderProvidersRail();
     loadCatalog(true);
   });
@@ -1680,7 +1768,8 @@ function bindEvents() {
     } else {
       result = await verifyClientTmdbKey(keyVal);
       if (result.valid) {
-        localStorage.setItem("streampulse_tmdb_key", keyVal);
+        safeStorageSet("streampulse_tmdb_key", keyVal);
+        watchProviderCache.clear();
       }
     }
     updateTmdbStatusUI(result);

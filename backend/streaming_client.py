@@ -11,8 +11,11 @@ Combines:
 from __future__ import annotations
 
 import asyncio
+import datetime
 import os
+import re
 import time
+from collections import OrderedDict
 from typing import Any
 from urllib.parse import quote_plus
 
@@ -69,23 +72,30 @@ CATEGORIES_METADATA: list[dict[str, str]] = [
 
 VALID_SORT_OPTIONS = {"POPULAR", "TRENDING", "IMDB_SCORE", "RELEASE_YEAR", "TMDB_POPULARITY", "RANDOM"}
 
-TMDB_TO_JW_GENRE: dict[str, int] = {
-    "act": 28,
-    "ani": 16,
-    "cmy": 35,
-    "crm": 80,
-    "doc": 99,
-    "drm": 18,
-    "fml": 10751,
-    "fnt": 14,
-    "hrr": 27,
-    "hst": 36,
-    "msc": 10402,
-    "rma": 10749,
-    "scf": 878,
-    "trl": 53,
-    "war": 10752,
-    "wsn": 37,
+# Exact TMDB Discover rules per JustWatch category code for Movie vs TV.
+CATEGORY_TMDB_RULES: dict[str, dict[str, dict[str, str] | None]] = {
+    "act": {"movie": {"genres": "28|12"}, "tv": {"genres": "10759"}},
+    "ani": {"movie": {"genres": "16"}, "tv": {"genres": "16"}},
+    "cmy": {"movie": {"genres": "35"}, "tv": {"genres": "35"}},
+    "crm": {"movie": {"genres": "80"}, "tv": {"genres": "80"}},
+    "doc": {"movie": {"genres": "99"}, "tv": {"genres": "99"}},
+    "drm": {"movie": {"genres": "18"}, "tv": {"genres": "18"}},
+    "fml": {"movie": {"genres": "10751"}, "tv": {"genres": "10751|10762"}},
+    "fnt": {"movie": {"genres": "14"}, "tv": {"genres": "10765", "keywords": "818|2343|177912|4152"}},
+    "hrr": {"movie": {"genres": "27"}, "tv": {"keywords": "315058|256183|10224|9714|12377|161261"}},
+    "hst": {"movie": {"genres": "36"}, "tv": {"keywords": "15126|10085|210608"}},
+    "msc": {"movie": {"genres": "10402"}, "tv": {"keywords": "6029|4344"}},
+    "trl": {"movie": {"genres": "53|9648"}, "tv": {"genres": "9648"}},
+    "rma": {"movie": {"genres": "10749"}, "tv": {"keywords": "9840"}},
+    "scf": {"movie": {"genres": "878"}, "tv": {"genres": "10765", "without_keywords": "818|2343"}},
+    "spt": {"movie": {"keywords": "6075"}, "tv": {"keywords": "6075"}},
+    "war": {"movie": {"genres": "10752"}, "tv": {"genres": "10768"}},
+    "wsn": {"movie": {"genres": "37"}, "tv": {"genres": "37"}},
+    "rly": {"movie": None, "tv": {"genres": "10764"}},
+    "eur": {
+        "movie": {"origin_countries": "FI|SE|NO|DK|GB|FR|DE|ES|IT|IE|NL|BE|PL"},
+        "tv": {"origin_countries": "FI|SE|NO|DK|GB|FR|DE|ES|IT|IE|NL|BE|PL"},
+    },
 }
 
 QUALITY_RANK = {"_4K": 4, "4K": 4, "UHD": 4, "HD": 3, "SD": 2, "": 1}
@@ -153,26 +163,39 @@ def categorize_monetization(monetization_type: str | None) -> str:
 class StreamingInventoryClient:
     """Async client combining TMDB API and JustWatch GraphQL for streaming search & discovery."""
 
+    MAX_CACHE_ENTRIES = 512
+
     def __init__(self, tmdb_api_key: str | None = None) -> None:
         self.tmdb_api_key: str = (tmdb_api_key or os.getenv("TMDB_API_KEY", "")).strip()
         self._http = httpx.AsyncClient(
             timeout=15.0,
+            limits=httpx.Limits(max_connections=20, max_keepalive_connections=10),
             headers={
-                "User-Agent": "StreamPulse/1.0 (Cross-Platform Streaming Aggregator)",
+                "User-Agent": "StreamPulse/1.1 (Cross-Platform Streaming Aggregator)",
                 "Accept": "application/json",
             },
         )
-        self._cache: dict[str, tuple[float, Any]] = {}
-        self._cache_ttl = 300.0  # 5 minutes cache
+        self._enrich_sem = asyncio.Semaphore(6)
+        self._cache: OrderedDict[str, tuple[float, float, Any]] = OrderedDict()
+        self._cache_ttl = 300.0  # 5 minutes default cache
 
     def _get_cache(self, key: str) -> Any | None:
-        item = self._cache.get(key)
-        if item and (time.time() - item[0]) < self._cache_ttl:
-            return item[1]
+        entry = self._cache.get(key)
+        if not entry:
+            return None
+        ts, ttl, value = entry
+        if (time.monotonic() - ts) < ttl:
+            self._cache.move_to_end(key)
+            return value
+        self._cache.pop(key, None)
         return None
 
-    def _set_cache(self, key: str, value: Any) -> None:
-        self._cache[key] = (time.time(), value)
+    def _set_cache(self, key: str, value: Any, ttl: float | None = None) -> None:
+        now = time.monotonic()
+        self._cache[key] = (now, ttl if ttl is not None else self._cache_ttl, value)
+        self._cache.move_to_end(key)
+        while len(self._cache) > self.MAX_CACHE_ENTRIES:
+            self._cache.popitem(last=False)
 
     def _tmdb_headers_and_params(self, extra_params: dict[str, Any] | None = None) -> tuple[dict[str, str], dict[str, Any]]:
         """Support both TMDB v3 API Key (32-char hex) and v4 Bearer Read Access Token."""
@@ -484,6 +507,17 @@ class StreamingInventoryClient:
 
         active_genres = [g for g in (genres or []) if g in GENRE_MAP_JW_TO_NAME]
         fetch_count = max(first, 36) if active_genres else first
+        cache_key = None
+        if jw_sort != "RANDOM":
+            cache_key = (
+                f"jw:{country}:{search_query.strip().lower()}:{','.join(sorted(providers or []))}:"
+                f"{media_type}:{','.join(sorted(active_genres))}:{monetization}:{jw_sort}:"
+                f"{year_min}:{year_max}:{first}:{after}"
+            )
+            cached = self._get_cache(cache_key)
+            if cached is not None:
+                return cached
+
         variables = {
             "country": country,
             "language": "en",
@@ -508,13 +542,16 @@ class StreamingInventoryClient:
                 if all(g in (item.get("genreCodes") or []) for g in active_genres)
             ][:first]
 
-        return {
+        result = {
             "totalCount": payload.get("totalCount", len(items)),
             "nextCursor": (payload.get("pageInfo") or {}).get("endCursor"),
             "hasNextPage": (payload.get("pageInfo") or {}).get("hasNextPage", False),
             "items": items,
             "engine": "justwatch_graphql",
         }
+        if cache_key:
+            self._set_cache(cache_key, result, ttl=60.0)
+        return result
 
     async def enrich_tmdb_item_with_direct_links(
         self,
@@ -581,17 +618,18 @@ class StreamingInventoryClient:
         matched_node = None
         if title:
             try:
-                resp = await self._http.post(
-                    JUSTWATCH_GRAPHQL_URL,
-                    json={
-                        "query": graphql_query,
-                        "variables": {
-                            "country": country.upper(),
-                            "language": "en",
-                            "filter": {"searchQuery": title, "objectTypes": [obj_type]},
+                async with self._enrich_sem:
+                    resp = await self._http.post(
+                        JUSTWATCH_GRAPHQL_URL,
+                        json={
+                            "query": graphql_query,
+                            "variables": {
+                                "country": country.upper(),
+                                "language": "en",
+                                "filter": {"searchQuery": title, "objectTypes": [obj_type]},
+                            },
                         },
-                    },
-                )
+                    )
                 if resp.status_code == 200:
                     edges = resp.json().get("data", {}).get("popularTitles", {}).get("edges") or []
                     for edge in edges:
@@ -681,12 +719,11 @@ class StreamingInventoryClient:
         Unified search & inventory discovery method with full category/genre filtering,
         sorting, and release year / past-month bounds.
         """
-        import datetime as _dt
-
         country = country.upper()
         active_genres = [g.strip() for g in (genres or []) if g.strip() in GENRE_MAP_JW_TO_NAME]
-        today_str = _dt.date.today().isoformat()
-        month_ago_str = (_dt.date.today() - _dt.timedelta(days=30)).isoformat()
+        today = datetime.date.today()
+        today_str = today.isoformat()
+        month_ago_str = (today - datetime.timedelta(days=30)).isoformat()
 
         # When TMDB API key is configured and user searches or browses on page 1 (and not using RANDOM sort):
         if self.tmdb_api_key and not after and sort_by != "RANDOM":
@@ -748,11 +785,14 @@ class StreamingInventoryClient:
                             "engine": "tmdb+justwatch_hybrid",
                         }
                 elif not search_query.strip() and (past_month or not active_genres):
-                    # TMDB Discover across selected watch providers (and exact 30-day release window when past_month=True)
-                    target_types = ["movie", "tv"] if (past_month and media_type == "all") else (["tv"] if media_type == "tv" else ["movie"])
-                    combined_raw: list[tuple[dict[str, Any], str]] = []
-                    total_count_sum = 0
-                    for t_type in target_types:
+                    # TMDB Discover across selected watch providers (parallel movie+TV fetch when media_type=='all')
+                    target_types = (
+                        ["movie", "tv"]
+                        if (past_month and media_type == "all")
+                        else (["tv"] if media_type == "tv" else ["movie"])
+                    )
+
+                    async def _fetch_discover_for_type(t_type: str) -> tuple[str, int, list[dict[str, Any]]]:
                         tmdb_sort_map = {
                             "POPULAR": "popularity.desc",
                             "TRENDING": "popularity.desc",
@@ -774,9 +814,33 @@ class StreamingInventoryClient:
                         else:
                             discover_params["with_watch_monetization_types"] = "flatrate|free|ads|rent|buy"
                         if active_genres:
-                            tmdb_gids = [str(TMDB_TO_JW_GENRE[g]) for g in active_genres if g in TMDB_TO_JW_GENRE]
-                            if tmdb_gids:
-                                discover_params["with_genres"] = ",".join(tmdb_gids)
+                            genre_parts: list[str] = []
+                            kw_parts: list[str] = []
+                            without_kw_parts: list[str] = []
+                            origin_parts: list[str] = []
+                            for cat_code in active_genres:
+                                rule_group = CATEGORY_TMDB_RULES.get(cat_code)
+                                if not rule_group:
+                                    continue
+                                rule = rule_group.get(t_type)
+                                if rule is None:
+                                    return (t_type, 0, [])
+                                if rule.get("genres"):
+                                    genre_parts.append(rule["genres"])
+                                if rule.get("keywords"):
+                                    kw_parts.append(rule["keywords"])
+                                if rule.get("without_keywords"):
+                                    without_kw_parts.append(rule["without_keywords"])
+                                if rule.get("origin_countries"):
+                                    origin_parts.append(rule["origin_countries"])
+                            if genre_parts:
+                                discover_params["with_genres"] = ",".join(dict.fromkeys(genre_parts))
+                            if kw_parts:
+                                discover_params["with_keywords"] = ",".join(dict.fromkeys(kw_parts))
+                            if without_kw_parts:
+                                discover_params["without_keywords"] = "|".join(dict.fromkeys(without_kw_parts))
+                            if origin_parts:
+                                discover_params["with_origin_country"] = "|".join(dict.fromkeys(origin_parts))
                         date_gte_key = "primary_release_date.gte" if t_type == "movie" else "first_air_date.gte"
                         date_lte_key = "primary_release_date.lte" if t_type == "movie" else "first_air_date.lte"
                         if past_month:
@@ -796,10 +860,17 @@ class StreamingInventoryClient:
                         )
                         if resp.status_code == 200:
                             data_json = resp.json()
-                            total_count_sum += data_json.get("total_results", 0)
                             limit = 8 if len(target_types) == 2 else 16
-                            for r in (data_json.get("results") or [])[:limit]:
-                                combined_raw.append((r, t_type))
+                            return (t_type, data_json.get("total_results", 0), (data_json.get("results") or [])[:limit])
+                        return (t_type, 0, [])
+
+                    discover_batches = await asyncio.gather(*[_fetch_discover_for_type(t) for t in target_types])
+                    combined_raw: list[tuple[dict[str, Any], str]] = []
+                    total_count_sum = 0
+                    for t_type, count_val, raw_items in discover_batches:
+                        total_count_sum += count_val
+                        for r in raw_items:
+                            combined_raw.append((r, t_type))
 
                     if combined_raw:
                         if len(target_types) == 2:
@@ -930,12 +1001,13 @@ class StreamingInventoryClient:
                     tmdb_id = tmdb_id or detail.get("tmdbId")
                     media_type = detail.get("mediaType", media_type)
 
-        # If TMDB API key is configured and we have tmdb_id, enrich with TMDB trailer, tagline, & watch link
-        if self.tmdb_api_key and tmdb_id:
+        # If TMDB API key is configured and we have a validated numeric tmdb_id, enrich with TMDB trailer, tagline, & watch link
+        safe_media_type = "tv" if media_type == "tv" else "movie"
+        if self.tmdb_api_key and tmdb_id and re.fullmatch(r"\d{1,12}", str(tmdb_id)):
             try:
                 headers, params = self._tmdb_headers_and_params({"append_to_response": "videos,watch/providers,credits"})
                 resp = await self._http.get(
-                    f"{TMDB_API_BASE}/{media_type}/{tmdb_id}",
+                    f"{TMDB_API_BASE}/{safe_media_type}/{tmdb_id}",
                     headers=headers,
                     params=params,
                 )
