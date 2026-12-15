@@ -8,12 +8,12 @@
 
 - **Universal Cross-Platform Search:** Search any movie, TV series, or keyword across all major streaming services in your selected country (`FI`, `US`, `GB`, `SE`, `NO`, `DK`, `DE`, `FR`, `ES`, `CA`, `AU`, `NL`).
 - **Search & Browse by Category:**
-  - Select a category directly inside the search bar (`💥 Action & Adventure`, `🚀 Sci-Fi`, `😂 Comedy`, `🕵️ Mystery & Thriller`, `🎭 Drama`, `🚓 Crime`, `🔪 Horror`, `🎨 Animation`, `🌍 Documentary`, `🐉 Fantasy`, `❤️ Romance`, `👨‍👩‍👧 Kids & Family`, etc.) or combine **multiple category pills** at once.
-  - Includes smart category keyword detection, release decade/era filtering, and sorting (`Most Popular`, `Trending Now`, `Highest Rated (IMDb)`, `Newest Releases`, `Surprise Me`).
+  - Select a category directly inside the search bar (`💥 Action & Adventure`, `🚀 Sci-Fi`, `😂 Comedy`, `🕵️ Mystery & Thriller`, `🎭 Drama`, `🚓 Crime`, `🔪 Horror`, `🎨 Animation`, `🌍 Documentary`, `🐉 Fantasy`, `❤️ Romance`, `👨‍👩‍👧 Kids & Family`, etc.) or combine **multiple category pills** at once with accurate Movie & TV category filtering.
+  - Includes smart category keyword detection, a **🆕 Past Month** quick toggle (exact 30-day release window), dynamic release decade/era filtering, and sorting (`Most Popular`, `Trending Now`, `Highest Rated (IMDb)`, `Newest Releases`, `Surprise Me`).
 - **Combined Platform Inventory Filter:** Toggle your subscribed streaming services (e.g., *Netflix + Disney+ + Yle Areena*) to browse only what is available on your platforms.
 - **One-Click Direct Launch:** Clicking any streaming service badge on a title card (or inside the title details modal) launches the movie or series directly on that streaming platform.
 - **Works Both on GitHub Pages (Static) & Local Python Server:**
-  - **GitHub Pages Mode (Zero-Server):** Uses the root [`index.html`](./index.html) with a built-in catalog snapshot ([`static/fallback_catalog.json`](./static/fallback_catalog.json)) for instant zero-key browsing, plus **100% client-side TMDB API integration** directly in the browser when a user enters a free TMDB API key.
+  - **GitHub Pages Mode (Zero-Server):** Uses the self-contained root [`index.html`](./index.html) (CSS, compacted catalog index, and JS bundled together via [`build_bundle.py`](./build_bundle.py)) with **100% client-side TMDB API integration** directly in the browser and zero third-party tracking CDNs.
   - **Local Python FastAPI Mode:** Runs a live dual-engine backend ([`app.py`](./app.py)) combining **TMDB API** and **JustWatch GraphQL** in real time.
 
 ---
@@ -38,17 +38,12 @@ Unlike JustWatch, **TMDB's API (`https://api.themoviedb.org/3`) allows direct br
 2. Open your GitHub Pages URL, click **Setup TMDB Key** in the top-right corner, and paste a free TMDB API Key from [themoviedb.org/settings/api](https://www.themoviedb.org/settings/api).
 3. With a TMDB key active, the browser queries TMDB's live `/search`, `/discover`, and `/watch/providers` endpoints directly from GitHub Pages!
 
-### Updating the Static Catalog Snapshot (Optional)
-To refresh the built-in zero-key snapshot ([`static/fallback_catalog.json`](./static/fallback_catalog.json)) before pushing to GitHub Pages, run:
+### Rebuilding the Self-Contained `index.html` (After Editing `static/`)
+Whenever you edit [`static/styles.css`](./static/styles.css), [`static/app.js`](./static/app.js), or [`static/catalog_data.js`](./static/catalog_data.js), run:
 ```bash
-python -c "import asyncio, json; from backend.streaming_client import StreamingInventoryClient, SUPPORTED_COUNTRIES, CATEGORIES_METADATA
-async def main():
-    c = StreamingInventoryClient()
-    snap = {'countries': SUPPORTED_COUNTRIES, 'categories': CATEGORIES_METADATA, 'providers': {'FI': await c.get_providers('FI'), 'US': await c.get_providers('US')}, 'catalog': {'FI': (await c.browse_or_search_justwatch('FI', first=60))['items'], 'US': (await c.browse_or_search_justwatch('US', first=40))['items']}}
-    await c.aclose()
-    open('static/fallback_catalog.json', 'w', encoding='utf-8').write(json.dumps(snap, ensure_ascii=False))
-asyncio.run(main())"
+python build_bundle.py
 ```
+This compacts the catalog index and re-embeds all styles, data, and scripts into root [`index.html`](./index.html) for GitHub Pages.
 
 ---
 
@@ -79,16 +74,19 @@ asyncio.run(main())"
 
 ```text
 Stream_app/
-├── index.html                   # Root entry point (GitHub Pages & FastAPI)
+├── index.html                   # Self-contained root entry point (GitHub Pages & FastAPI)
+├── favicon.svg                  # Branded StreamPulse SVG favicon & PWA icon
 ├── manifest.json                # PWA manifest for Desktop/Mobile installation
 ├── sw.js                        # Service worker for offline caching
 ├── .nojekyll                    # Ensures GitHub Pages serves static assets directly
 ├── app.py                       # FastAPI backend server with automatic port selection
+├── build_bundle.py              # Compacts catalog data & bundles static assets into index.html
 ├── requirements.txt             # Python dependencies
 ├── backend/
 │   └── streaming_client.py      # Dual-engine TMDB + JustWatch GraphQL async client
 └── static/
-    ├── styles.css               # Responsive dark-mode cinema UI styles
+    ├── styles.css               # Responsive dark-mode cinema UI & ambient background styles
     ├── app.js                   # Hybrid frontend (FastAPI backend + GitHub Pages client-side mode)
-    └── fallback_catalog.json    # Pre-loaded live catalog snapshot for GitHub Pages
+    ├── catalog_data.js          # Compacted JustWatch direct-link & provider index
+    └── favicon.svg              # Copy of SVG favicon for static assets
 ```

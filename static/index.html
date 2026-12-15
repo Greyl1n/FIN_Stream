@@ -4,13 +4,14 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <meta name="theme-color" content="#0b0f19" />
+  <meta name="description" content="StreamPulse — Search movies and TV series across Netflix, Disney+, Max, Prime Video, Apple TV+, Yle Areena, and launch directly into the streaming platform." />
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
   <title>StreamPulse — Universal Streaming Search & Inventory</title>
+  <link rel="icon" type="image/svg+xml" href="./favicon.svg" />
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0%25' y1='0%25' x2='100%25' y2='100%25'%3E%3Cstop offset='0%25' stop-color='%234f46e5'/%3E%3Cstop offset='55%25' stop-color='%237c3aed'/%3E%3Cstop offset='100%25' stop-color='%23a855f7'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect x='2' y='2' width='60' height='60' rx='16' fill='url(%23g)'/%3E%3Cpath d='M46 21.5 A15.5 15.5 0 0 1 46 42.5' fill='none' stroke='%2338bdf8' stroke-width='3' stroke-linecap='round'/%3E%3Cpath d='M21 18.8 C21 17.2 22.8 16.2 24.2 17.1 L43.4 29.8 C44.6 30.6 44.6 32.4 43.4 33.2 L24.2 45.9 C22.8 46.8 21 45.8 21 44.2 Z' fill='%23fff'/%3E%3C/svg%3E" />
+  <link rel="apple-touch-icon" href="./favicon.svg" />
   <link rel="manifest" href="./manifest.json" />
-  <link rel="preconnect" href="https://fonts.googleapis.com" />
-  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap" rel="stylesheet" />
   <style id="embedded-styles">
 :root {
   --bg-primary: #0b0f19;
@@ -39,8 +40,16 @@
 }
 
 body {
-  font-family: 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
-  background-color: var(--bg-primary);
+  font-family: system-ui, -apple-system, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif;
+  background-color: #080c15;
+  background-image:
+    radial-gradient(ellipse 80% 50% at 12% -5%, rgba(99, 102, 241, 0.22), transparent 60%),
+    radial-gradient(ellipse 65% 45% at 88% 8%, rgba(168, 85, 247, 0.16), transparent 58%),
+    radial-gradient(ellipse 55% 40% at 50% 105%, rgba(14, 165, 233, 0.12), transparent 62%),
+    radial-gradient(rgba(255, 255, 255, 0.035) 1px, transparent 1px),
+    linear-gradient(180deg, #090d18 0%, #0b0f19 48%, #070a12 100%);
+  background-size: 100% 100%, 100% 100%, 100% 100%, 28px 28px, 100% 100%;
+  background-attachment: fixed, fixed, fixed, scroll, fixed;
   color: var(--text-primary);
   min-height: 100vh;
   padding-bottom: 80px;
@@ -52,8 +61,9 @@ body {
   position: sticky;
   top: 0;
   z-index: 40;
-  background: rgba(11, 15, 25, 0.88);
-  backdrop-filter: blur(16px);
+  background: rgba(9, 13, 24, 0.82);
+  backdrop-filter: blur(18px);
+  -webkit-backdrop-filter: blur(18px);
   border-bottom: 1px solid var(--border-subtle);
 }
 
@@ -302,11 +312,14 @@ body {
 
 /* Streaming Providers Bar */
 .providers-section {
-  background: var(--bg-secondary);
+  background: rgba(19, 26, 42, 0.76);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
   border: 1px solid var(--border-subtle);
   border-radius: var(--radius-lg);
   padding: 16px 18px;
   margin-bottom: 18px;
+  box-shadow: 0 8px 28px rgba(0, 0, 0, 0.24);
 }
 
 .providers-header {
@@ -404,11 +417,14 @@ body {
 
 /* Visual Categories Section */
 .categories-section {
-  background: var(--bg-secondary);
+  background: rgba(19, 26, 42, 0.76);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
   border: 1px solid var(--border-subtle);
   border-radius: var(--radius-lg);
   padding: 14px 18px;
   margin-bottom: 18px;
+  box-shadow: 0 8px 28px rgba(0, 0, 0, 0.24);
 }
 
 .categories-rail {
@@ -1120,6 +1136,7 @@ body {
 
 @media (max-width: 768px) {
   body {
+    background-attachment: scroll;
     padding-bottom: calc(74px + env(safe-area-inset-bottom, 0px));
   }
 
@@ -2154,7 +2171,23 @@ async function detectBackend() {
   return null;
 }
 
+function populateDynamicEraOptions() {
+  if (!els.eraSelect) return;
+  const nowYear = new Date().getFullYear();
+  const prevYear = nowYear - 1;
+  els.eraSelect.innerHTML = `
+    <option value="">🗓️ Any Release Year</option>
+    <option value="${prevYear}-${nowYear}">New Releases (${prevYear}–${nowYear})</option>
+    <option value="2020-${nowYear}">2020s (2020–Now)</option>
+    <option value="2010-2019">2010s (2010–2019)</option>
+    <option value="2000-2009">2000s (2000–2009)</option>
+    <option value="1990-1999">1990s (1990–1999)</option>
+    <option value="1900-1989">Classics (Before 1990)</option>
+  `;
+}
+
 async function initApp() {
+  populateDynamicEraOptions();
   buildJustWatchDirectLinkIndex();
   updateWatchlistBadge();
   bindEvents();

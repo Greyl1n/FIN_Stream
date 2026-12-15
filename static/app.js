@@ -352,7 +352,23 @@ async function detectBackend() {
   return null;
 }
 
+function populateDynamicEraOptions() {
+  if (!els.eraSelect) return;
+  const nowYear = new Date().getFullYear();
+  const prevYear = nowYear - 1;
+  els.eraSelect.innerHTML = `
+    <option value="">🗓️ Any Release Year</option>
+    <option value="${prevYear}-${nowYear}">New Releases (${prevYear}–${nowYear})</option>
+    <option value="2020-${nowYear}">2020s (2020–Now)</option>
+    <option value="2010-2019">2010s (2010–2019)</option>
+    <option value="2000-2009">2000s (2000–2009)</option>
+    <option value="1990-1999">1990s (1990–1999)</option>
+    <option value="1900-1989">Classics (Before 1990)</option>
+  `;
+}
+
 async function initApp() {
+  populateDynamicEraOptions();
   buildJustWatchDirectLinkIndex();
   updateWatchlistBadge();
   bindEvents();

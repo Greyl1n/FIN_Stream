@@ -247,6 +247,12 @@ async def get_title_detail(
 app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 
 
+@app.get("/favicon.svg")
+@app.get("/favicon.ico")
+async def serve_favicon() -> FileResponse:
+    return FileResponse(BASE_DIR / "favicon.svg", media_type="image/svg+xml")
+
+
 @app.get("/manifest.json")
 async def serve_manifest() -> FileResponse:
     return FileResponse(BASE_DIR / "manifest.json", media_type="application/manifest+json")
